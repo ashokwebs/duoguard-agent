@@ -63,7 +63,8 @@ TOOLS = [
             "properties": {
                 "file_path": {"type": "string", "description": "Path to the target file to modify."},
                 "line_number": {"type": "integer", "description": "Line number to replace."},
-                "replacement_code": {"type": "string", "description": "Verified secure replacement code."}
+                "replacement_code": {"type": "string", "description": "Verified secure replacement code."},
+                "end_line": {"type": "integer", "description": "Last line to replace, as returned by duoguard_generate_remediation. Defaults to line_number."}
             },
             "required": ["file_path", "line_number", "replacement_code"]
         }
@@ -122,7 +123,9 @@ def handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         file_path = Path(arguments.get("file_path", "")).resolve()
         line_num = arguments.get("line_number", 1)
         replacement = arguments.get("replacement_code", "")
-        success = RemediationEngine.apply_patch_to_file(file_path, line_num, replacement)
+        success = RemediationEngine.apply_patch_to_file(
+            file_path, line_num, replacement, arguments.get("end_line")
+        )
         return {"success": success, "file": str(file_path), "line": line_num}
 
     else:

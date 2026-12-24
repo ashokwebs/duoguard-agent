@@ -118,7 +118,8 @@ def cmd_scan(args):
                 
                 # Show quick fix recommendation
                 fix = RemediationEngine.generate_fix(f)
-                print(f"     {C.BOLD}Suggested Fix{C.RESET}: {fix['explanation']}")
+                label = "Suggested Fix" if fix["auto_fixable"] else "Manual Fix Needed"
+                print(f"     {C.BOLD}{label}{C.RESET}: {fix['explanation']}")
                 print()
 
         print("=" * 70 + "\n")

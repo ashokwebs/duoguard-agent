@@ -29,6 +29,9 @@ def generate_html_report(findings: List[Finding], target_root: Path) -> str:
 
         escaped_code = html.escape(f.code_snippet)
         escaped_replacement = html.escape(fix["replacement_code"])
+        remediation_title = (
+            "GitLab Duo Suggested Remediation" if fix["auto_fixable"] else "Manual Fix Needed"
+        )
         escaped_explanation = html.escape(fix["explanation"])
 
         row_html = f"""
@@ -51,7 +54,7 @@ def generate_html_report(findings: List[Finding], target_root: Path) -> str:
             <pre><code>{escaped_code}</code></pre>
           </div>
           <div class="remediation-box">
-            <div class="remediation-title">🦊 GitLab Duo Suggested Remediation:</div>
+            <div class="remediation-title">🦊 {remediation_title}:</div>
             <p class="remediation-desc">{escaped_explanation}</p>
             <pre class="patch"><code>{escaped_replacement}</code></pre>
           </div>

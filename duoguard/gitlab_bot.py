@@ -58,8 +58,10 @@ def format_mr_security_comment(findings: List[Finding], target_root: Path) -> st
         fix = RemediationEngine.generate_fix(f)
         md.append(f"#### Finding #{idx}: {f.name} (`{rel}:{f.line_number}`)")
         md.append(f"*{f.description}*")
-        md.append(f"\n**Suggested Fix:** {fix['explanation']}\n")
-        md.append(f"```suggestion:-0+0\n{fix['replacement_code']}\n```\n")
+        label = "Suggested Fix" if fix["gitlab_suggestion"] else "Manual Fix Needed"
+        md.append(f"\n**{label}:** {fix['explanation']}\n")
+        if fix["gitlab_suggestion"]:
+            md.append(f"{fix['gitlab_suggestion']}\n")
 
     if len(findings) > 5:
         md.append(f"\n*... and {len(findings) - 5} additional findings logged to `gl-sast-report.json`.*\n")

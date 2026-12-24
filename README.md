@@ -73,6 +73,22 @@ By synthesizing **semantic Abstract Syntax Tree (AST) taint tracking** with **re
 5. **Automated GitLab Duo Code Suggestions:**
    - Outputs GitLab-compatible ````suggestion:-0+0```` code diffs for instant one-click commits inside Merge Request review threads.
 
+### Shell command fixes (Python)
+
+For `os.system(...)` and `subprocess.*(..., shell=True)`, DuoGuard suggests the same call with a list of arguments and no shell:
+
+```python
+# before
+rc = os.system(f"echo hi {user_input}")
+# after
+import subprocess
+rc = subprocess.run(["echo", "hi", str(user_input)]).returncode
+```
+
+- Each inserted value becomes exactly one argument, so it cannot add commands or extra arguments. A value that starts with `-` can still be read as an option by the program, so validate it.
+- Pipes, redirects, `&&`, `;`, `$VAR`, wildcards, shell builtins such as `cd`, and commands built somewhere else are **not** rewritten. DuoGuard says why, explains how to fix the call by hand, and leaves the code as it is (`auto_fixable` is `false`).
+- Commands are read with POSIX shell rules. Commands written for Windows `cmd.exe` need a manual check.
+
 ---
 
 ## 🚀 Quickstart & Installation
@@ -112,7 +128,7 @@ pytest -v tests/
 ```
 Output:
 ```
-============================== 20 passed in 0.05s ==============================
+============================== 95 passed in 9.72s ==============================
 ```
 
 ---
@@ -166,7 +182,7 @@ Connect DuoGuard to GitLab Duo or any MCP-compatible conversational client:
 | `duoguard_scan_path` | `path` | Scans directory/file and returns prioritized findings with CVSS. |
 | `duoguard_verify_reachability` | `source_code` | Semantic taint reachability verification. |
 | `duoguard_generate_remediation` | `file_path`, `line_number`, `cwe`, `code_snippet` | Generates drop-in fix, rationale, and unified diff. |
-| `duoguard_apply_patch` | `file_path`, `line_number`, `replacement_code` | Applies verified remediation to disk. |
+| `duoguard_apply_patch` | `file_path`, `line_number`, `replacement_code`, `end_line` (optional) | Applies verified remediation to disk. |
 
 ---
 
