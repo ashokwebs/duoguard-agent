@@ -59,7 +59,7 @@ class RemediationEngine:
         # Unified Diff calculation if original_file_content is provided
         diff_str = ""
         if original_file_content:
-            lines = original_file_content.splitlines(keepends=True)
+            lines = RemediationEngine._lines(original_file_content)
             if 0 < line_num <= len(lines):
                 modified_lines = RemediationEngine._replace_lines(lines, line_num, end_line, replacement)
 
@@ -193,11 +193,18 @@ class RemediationEngine:
             return False
 
     @staticmethod
+    def _lines(text: str) -> List[str]:
+        """The lines with their endings. splitlines() would also split at a form feed."""
+        return re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", text)
+
+    @staticmethod
     def _replace_lines(lines: List[str], start: int, end: int, replacement: str) -> List[str]:
         """Replace lines start..end (1-based) and indent the new code like line `start`."""
         first = lines[start - 1]
         indent = first[:len(first) - len(first.lstrip())]
-        new_code = "\n".join(indent + l if l.strip() else l for l in replacement.splitlines()) + "\n"
+        ending = "\r\n" if first.endswith("\r\n") else "\n"
+        new_lines = replacement.removesuffix("\n").split("\n")
+        new_code = "".join((indent + l if l.strip() else l) + ending for l in new_lines)
         return lines[:start - 1] + [new_code] + lines[end:]
 
     @staticmethod
@@ -210,8 +217,9 @@ class RemediationEngine:
         the patch would turn a valid Python file into an invalid one.
         """
         try:
-            content = file_path.read_text(encoding="utf-8")
-            lines = content.splitlines(keepends=True)
+            with file_path.open(encoding="utf-8", newline="") as f:  # keep Windows line endings
+                content = f.read()
+            lines = RemediationEngine._lines(content)
             end_line = end_line or line_number
             if not (0 < line_number <= end_line <= len(lines)):
                 return False
@@ -223,7 +231,7 @@ class RemediationEngine:
                     and not RemediationEngine._parses(patched)):
                 return False
 
-            file_path.write_text(patched, encoding="utf-8")
+            file_path.write_text(patched, encoding="utf-8", newline="")
             return True
         except Exception:
             return False

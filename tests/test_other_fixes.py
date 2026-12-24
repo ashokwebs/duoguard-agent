@@ -372,6 +372,18 @@ f("sample.py")
     assert run(path) == expected
 
 
+def test_line_endings_and_form_feeds_are_kept(tmp_path):
+    path = tmp_path / "sample.py"
+    before = b"import os\r\nx = 1\r\n\x0c\r\ndef f(filename):\r\n    y = 2\r\n    return open('./' + filename)\r\n"
+    path.write_bytes(before + b"z = 3\r\n")
+    findings = scan(path)
+    assert [f.line_number for f in findings] == [6]
+    fix_all(path, "CWE-22")
+    after = path.read_bytes()
+    assert after.startswith(before[:before.index(b"    return")]) and after.endswith(b"safe_path)\r\nz = 3\r\n")
+    assert after.count(b"\n") == after.count(b"\r\n") == 11
+
+
 PATHS_REFUSED = {
     "no_folder": ("print(open('data/' * 0 + 'data/a.txt' if not filename else filename).read())", "which folder"),
     "prefix_only": ('os.chdir("data"); print(open("a" + filename[1:]).read())', "which folder"),

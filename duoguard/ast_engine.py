@@ -66,7 +66,7 @@ class TaintFlowFinding:
 class PythonASTTaintAnalyzer(ast.NodeVisitor):
     def __init__(self, source_code: str, filename: str = "<unknown>", context: Optional[Context] = None):
         self.source_code = source_code
-        self.lines = source_code.splitlines()
+        self.lines = source_code.split("\n")  # not splitlines(): a form feed does not end a line
         self.filename = filename
         self.tainted_vars: Set[str] = set()
         self.sanitized_vars: Dict[str, str] = {}  # var_name -> sanitizer_name

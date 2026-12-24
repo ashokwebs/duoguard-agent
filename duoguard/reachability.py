@@ -85,7 +85,7 @@ class ReachabilityAnalyzer:
                 )
 
         # 2. Pattern & Secret Analysis for Multi-language support
-        lines = content.splitlines()
+        lines = content.split("\n")
         system_lines, safe_extracts = python_line_facts(content) if ext == ".py" else (set(), set())
         for rule in VULNERABILITY_CATALOG:
             if ext not in rule["exts"]:
