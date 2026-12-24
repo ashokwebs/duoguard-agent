@@ -8,8 +8,27 @@ import ast
 import difflib
 from typing import Dict, Any, List, Optional, Tuple
 from pathlib import Path
+from duoguard.node_fix import is_code, rewrite_exec_call, rewrite_script_secret, scan
+from duoguard.other_fixes import advice_only, rewrite_load_call, rewrite_python_secret
 from duoguard.reachability import Finding
-from duoguard.shell_fix import CannotRewrite, rewrite_shell_calls
+from duoguard.shell_fix import rewrite_shell_calls
+from duoguard.source_edit import CannotRewrite, Rewrite, indent_of
+
+SCRIPT_FILES = {".js", ".ts"}
+OTHER_FILES = {".json", ".env", ".yaml", ".yml", ".rs", ".go"}
+
+TOPICS = {
+    "CWE-798": "hardcoded secret", "CWE-78": "shell command", "CWE-89": "SQL query",
+    "CWE-22": "file path", "CWE-502": "data loading", "CWE-94": "code evaluation",
+    "CWE-918": "outgoing request",
+}
+PARSE_ADVICE = {
+    "CWE-798": "load the value from an environment variable",
+    "CWE-78": "pass the command as a list of arguments, without a shell",
+    "CWE-89": "pass the values as query parameters",
+    "CWE-22": "check that the resolved path is inside the allowed folder",
+    "CWE-502": "use a format that only holds data, such as JSON",
+}
 
 
 class RemediationEngine:
@@ -23,76 +42,16 @@ class RemediationEngine:
         - target_line: The line to replace
         - replacement_code: Secure drop-in code
         - end_line: Last original line that replacement_code replaces
-        - auto_fixable: False if a person has to write the fix. For shell commands,
-          replacement_code is then the original code under a comment that says why
+        - auto_fixable: False if a person has to write the fix. replacement_code is
+          then the original code, under a comment that says why where that is possible
         - diff: Unified diff format
         - gitlab_suggestion: GitLab Duo compatible suggestion block
         """
         line_num = finding.line_number
         snippet = finding.code_snippet
-
-        replacement = ""
-        explanation = ""
-        end_line = line_num
-        auto_fixable = True
-        indent = ""
-
-        # 1. Hardcoded Secrets
-        if finding.cwe == "CWE-798":
-            explanation = "Extracted hardcoded secret into an environment variable to prevent credential leakage in source control."
-            if "os.environ" not in snippet:
-                var_name = "APP_SECRET_KEY"
-                if "AKIA" in snippet:
-                    var_name = "AWS_ACCESS_KEY_ID"
-                elif "glpat" in snippet:
-                    var_name = "GITLAB_API_TOKEN"
-                
-                # Check language syntax
-                if "=" in snippet and not snippet.strip().startswith("const ") and not snippet.strip().startswith("let "):
-                    # Python assignment
-                    left_side = snippet.split("=")[0].strip()
-                    replacement = f'{left_side} = os.environ.get("{var_name}")'
-                else:
-                    # Generic JS / TS
-                    left_side = snippet.split("=")[0].strip()
-                    replacement = f'{left_side} = process.env.{var_name};'
-
-        # 2. Command Injection (CWE-78)
-        elif finding.cwe == "CWE-78":
-            if Path(finding.file_path).suffix.lower() in (".js", ".ts"):
-                explanation = "Replaced shell execution with safe parameterized array invocation (avoiding shell=True injection vectors)."
-                replacement = snippet.replace("exec(", "execFile(").replace("execSync(", "execFileSync(")
-            else:
-                replacement, explanation, end_line, auto_fixable, indent = (
-                    RemediationEngine._fix_python_shell_call(finding, original_file_content)
-                )
-
-        # 3. SQL Injection (CWE-89)
-        elif finding.cwe == "CWE-89":
-            explanation = "Converted string-interpolated query into a parameterized SQL statement with bind parameters."
-            replacement = (
-                "# Secure parameterized query\n"
-                "cursor.execute(\"SELECT * FROM items WHERE id = ?\", (item_id,))"
-            )
-
-        # 4. Path Traversal (CWE-22)
-        elif finding.cwe == "CWE-22":
-            explanation = "Sanitized user-controlled file path using basename isolation to prevent directory traversal escapes."
-            if "open(" in snippet:
-                replacement = 'safe_filename = os.path.basename(user_path)\nwith open(safe_filename, "r") as f:'
-            else:
-                replacement = "safe_path = Path(base_dir).resolve() / Path(rel_path).name"
-
-        # 5. Insecure Deserialization (CWE-502)
-        elif finding.cwe == "CWE-502":
-            explanation = "Replaced insecure pickle deserialization with safe JSON parsing."
-            replacement = snippet.replace("pickle.loads(", "json.loads(").replace("pickle.load(", "json.load(")
-
-        # Default fallback if rule-specific template is missing
-        if not replacement:
-            replacement = f"# DUOGUARD SECURITY REVIEW: Verify and sanitize input before {finding.name}"
-            explanation = f"Manual sanitization required for {finding.name} ({finding.cwe})."
-            auto_fixable = False
+        replacement, explanation, end_line, auto_fixable, indent = (
+            RemediationEngine._fix(finding, original_file_content)
+        )
 
         # Unified Diff calculation if original_file_content is provided
         diff_str = ""
@@ -114,7 +73,7 @@ class RemediationEngine:
         # (a suggestion replaces whole lines, so it has to carry the indentation)
         suggested = "\n".join(indent + l if l.strip() else l for l in replacement.split("\n"))
         gitlab_suggestion = f"```suggestion:-0+{end_line - line_num}\n{suggested}\n```"
-        if finding.cwe == "CWE-78" and not auto_fixable:
+        if not auto_fixable:
             gitlab_suggestion = ""  # nothing worth committing with one click
 
         return {
@@ -131,9 +90,26 @@ class RemediationEngine:
         }
 
     @staticmethod
-    def _fix_python_shell_call(
-        finding: Finding, content: Optional[str]
-    ) -> Tuple[str, str, int, bool, str]:
+    def _rewrite(finding: Finding, source: str, line: int) -> Rewrite:
+        """The rewrite for one finding. Raises CannotRewrite if a person has to do it."""
+        suffix = Path(finding.file_path).suffix.lower()
+        is_script = suffix in SCRIPT_FILES
+        if finding.cwe == "CWE-798" and is_script:
+            return rewrite_script_secret(source, line, suffix == ".ts")
+        if finding.cwe == "CWE-78" and is_script:
+            return rewrite_exec_call(source, line)
+        if suffix in OTHER_FILES or is_script:
+            raise advice_only(finding.cwe, suffix)
+        if finding.cwe == "CWE-798":
+            return rewrite_python_secret(source, line)
+        if finding.cwe == "CWE-78":
+            return rewrite_shell_calls(source, line)
+        if finding.cwe == "CWE-502":
+            return rewrite_load_call(source, line)
+        raise advice_only(finding.cwe, suffix)
+
+    @staticmethod
+    def _fix(finding: Finding, content: Optional[str]) -> Tuple[str, str, int, bool, str]:
         """Returns (replacement, explanation, end_line, auto_fixable, indentation)."""
         line_num = finding.line_number
         snippet = finding.code_snippet.strip()
@@ -157,33 +133,47 @@ class RemediationEngine:
             original = snippet
             source = snippet + ("\n    pass" if snippet.endswith(":") else "")
             source_line = 1
-        indent = original[:len(original) - len(original.lstrip())]
+        indent = indent_of(original)
 
         try:
-            fix = rewrite_shell_calls(source, source_line)
-        except (CannotRewrite, SyntaxError, ValueError) as err:
+            fix = RemediationEngine._rewrite(finding, source, source_line)
+        except (CannotRewrite, SyntaxError, ValueError, RecursionError) as err:
             if isinstance(err, CannotRewrite):
                 reason, guidance = err.reason, err.guidance
             else:
-                reason = "the code around this call could not be parsed"
-                guidance = "pass the command as a list of arguments, without a shell"
+                reason = "the code around this line could not be parsed"
+                guidance = PARSE_ADVICE.get(finding.cwe, "check the input before it reaches this line")
             explanation = f"No automatic fix: {reason}. To fix it by hand, {guidance}."
-            comment = f"# DUOGUARD: shell command not fixed automatically: {reason}."
-            if not in_file:
-                return f"{comment}\n{original}", explanation, line_num, False, indent
             # The original code stays, so applying this never removes behaviour.
-            replacement = f"{comment}\n{original.strip()}"
-            commented = lines[:line_num - 1] + [indent + comment] + lines[line_num - 1:]
-            if not RemediationEngine._parses("\n".join(commented)):
-                replacement = original.strip()
+            comment = f"DUOGUARD: {TOPICS.get(finding.cwe, 'finding')} not fixed automatically: {reason}."
+            replacement = RemediationEngine._with_comment(
+                finding.file_path, lines if in_file else [original], line_num if in_file else 1, comment)
             return replacement, explanation, line_num, False, indent
 
-        explanation = " ".join(
-            ["Replaced the shell command with a list of arguments, so no shell reads the values."]
-            + fix.notes
-        )
+        explanation = " ".join([fix.summary] + fix.notes)
         end_line = line_num + fix.end_line - source_line
         return fix.replacement, explanation, end_line, True, indent
+
+    @staticmethod
+    def _with_comment(file_path: str, lines: List[str], line: int, comment: str) -> str:
+        """The line with a comment above it, or the line alone where a comment could change the file."""
+        original = lines[line - 1]
+        suffix = Path(file_path).suffix.lower()
+        if suffix in OTHER_FILES:
+            return original.strip()
+        source = "\n".join(lines)
+        if suffix in SCRIPT_FILES:
+            try:
+                in_code = is_code(scan(source), len("\n".join(lines[:line - 1])) + (line > 1))
+            except CannotRewrite:
+                in_code = False
+            return f"// {comment}\n{original.strip()}" if in_code else original.strip()
+        commented = "\n".join(lines[:line - 1] + [indent_of(original) + "# " + comment] + lines[line - 1:])
+        try:
+            unchanged = ast.dump(ast.parse(commented)) == ast.dump(ast.parse(source))
+        except (SyntaxError, ValueError):
+            unchanged = len(lines) == 1  # only a snippet, for example the start of a with block
+        return f"# {comment}\n{original.strip()}" if unchanged else original.strip()
 
     @staticmethod
     def _parses(source: str) -> bool:

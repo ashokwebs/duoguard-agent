@@ -7,6 +7,7 @@ distinguishing between sanitized and unescaped data flows.
 import ast
 from typing import List, Dict, Any, Set, Optional
 from dataclasses import dataclass, field
+from duoguard.other_fixes import is_safe_yaml_load
 from duoguard.shell_fix import is_shell_call
 from duoguard.source_edit import Context, dotted_name
 
@@ -158,6 +159,9 @@ class PythonASTTaintAnalyzer(ast.NodeVisitor):
         if not matched_sink or matched_sink == "subprocess.check_call":
             is_shell = is_shell_call(node, self.context)
             matched_sink = self.context.full_name(node.func) if is_shell else None
+
+        if matched_sink == "yaml.load" and is_safe_yaml_load(node, self.context):
+            matched_sink = None
 
         if matched_sink:
             sink_meta = DANGEROUS_SINKS[matched_sink]
