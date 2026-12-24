@@ -5,9 +5,10 @@ distinguishing between sanitized and unescaped data flows.
 """
 
 import ast
-from typing import List, Dict, Any, Set, Optional
+from typing import List, Dict, Any, Set, Optional, Tuple
 from dataclasses import dataclass, field
 from duoguard.other_fixes import is_safe_yaml_load
+from duoguard.path_fix import checked_paths, safe_extract_lines
 from duoguard.shell_fix import is_shell_call
 from duoguard.source_edit import Context, dotted_name
 
@@ -71,6 +72,7 @@ class PythonASTTaintAnalyzer(ast.NodeVisitor):
         self.sanitized_vars: Dict[str, str] = {}  # var_name -> sanitizer_name
         self.findings: List[TaintFlowFinding] = []
         self.context = context or Context(ast.parse(source_code))
+        self.checked_paths = checked_paths(self.context)
 
     def _get_call_name(self, node: ast.Call) -> str:
         """Resolve dotted or simple call function name."""
@@ -214,6 +216,14 @@ class PythonASTTaintAnalyzer(ast.NodeVisitor):
                         is_san = True
                         san_name = "execve_array_isolation"
 
+                    # The code already stops if this path is outside a base folder
+                    if sink_meta["cwe"] == "CWE-22" and any(
+                        t_name == path and base not in self.tainted_vars and first <= node.lineno <= last
+                        for path, base, first, last in self.checked_paths
+                    ):
+                        is_san = True
+                        san_name = "path_check"
+
                     line_no = getattr(node, "lineno", 1)
                     col_offset = getattr(node, "col_offset", 0)
                     snippet = self.lines[line_no - 1].strip() if 0 < line_no <= len(self.lines) else ""
@@ -268,14 +278,18 @@ def analyze_python_ast(source_code: str, filename: str = "<unknown>") -> List[Ta
     return analyzer.findings
 
 
-def renamed_system_lines(source_code: str) -> Set[int]:
-    """Lines that call os.system() under another name, which the line patterns cannot see."""
+def python_line_facts(source_code: str) -> Tuple[Set[int], Set[int]]:
+    """
+    What the line patterns cannot see: lines that call os.system() under another
+    name, and lines that extract an archive safely.
+    """
     try:
         context = Context(ast.parse(source_code))
     except (SyntaxError, ValueError):
-        return set()
-    return {
+        return set(), set()
+    renamed = {
         node.lineno for node in ast.walk(context.tree)
         if isinstance(node, ast.Call) and context.full_name(node.func) == "os.system"
         and dotted_name(node.func) != "os.system"
     }
+    return renamed, safe_extract_lines(context)

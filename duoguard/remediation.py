@@ -6,10 +6,12 @@ inline suggestions to fix AST taint flaws.
 
 import ast
 import difflib
+import re
 from typing import Dict, Any, List, Optional, Tuple
 from pathlib import Path
 from duoguard.node_fix import is_code, rewrite_exec_call, rewrite_script_secret, scan
 from duoguard.other_fixes import advice_only, rewrite_load_call, rewrite_python_secret
+from duoguard.path_fix import rewrite_extract_call, rewrite_open_call
 from duoguard.reachability import Finding
 from duoguard.shell_fix import rewrite_shell_calls
 from duoguard.source_edit import CannotRewrite, Rewrite, indent_of
@@ -107,6 +109,10 @@ class RemediationEngine:
             return rewrite_shell_calls(source, line)
         if finding.cwe == "CWE-89":
             return rewrite_sql_call(source, line)
+        if finding.cwe == "CWE-22":
+            if re.search(r"\.extract(?:all)?\s*\(", source.split("\n")[line - 1]):
+                return rewrite_extract_call(source, line)
+            return rewrite_open_call(source, line)
         if finding.cwe == "CWE-502":
             return rewrite_load_call(source, line)
         raise advice_only(finding.cwe, suffix)

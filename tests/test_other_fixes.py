@@ -14,6 +14,7 @@ import textwrap
 
 import pytest
 
+from duoguard.gitlab_bot import format_mr_security_comment
 from duoguard.mcp_server import handle_tool_call
 from duoguard.reachability import ReachabilityAnalyzer
 from duoguard.remediation import RemediationEngine
@@ -275,6 +276,214 @@ def test_sql_needs_a_known_driver(tmp_path):
 
 
 # --------------------------------------------------------------------------
+# Paths (CWE-22)
+# --------------------------------------------------------------------------
+
+FOLDERS = """
+import os, io
+from pathlib import Path
+os.makedirs("data/sub", exist_ok=True)
+os.makedirs("data-private", exist_ok=True)
+for name in ("data/a.txt", "data/sub/b.txt", "data-private/c.txt", "secret.txt"):
+    with open(name, "w") as handle:
+        handle.write("content of " + name)
+if not os.path.lexists("data/link"):
+    os.symlink(os.path.abspath("secret.txt"), "data/link")
+BASE = "data"
+SLASHED = "data/"
+FOLDER = Path(__file__).resolve().parent / "data"
+"""
+PATHS = {
+    "concat": 'with open("data/" + filename) as f:\n        print(f.read())',
+    "fstring": 'with open(f"data/{filename}", "r", encoding="utf-8") as f:\n        print(f.read())',
+    "fstring_constant": 'print(open(f"{BASE}/{filename}").read())',
+    "format": 'print(open("data/{}".format(filename)).read())',
+    "percent": 'print(open("data/%s" % filename).read())',
+    "constant_with_slash": "print(open(SLASHED + filename).read())",
+    "join": 'print(open(os.path.join("data", filename)).read())',
+    "join_constant": "print(open(os.path.join(BASE, filename)).read())",
+    "join_file_folder":
+        'print(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", filename)).read())',
+    "pathlib": 'print(open(Path("data") / filename).read())',
+    "pathlib_constant": "print(open(FOLDER / filename).read())",
+    "variable": "path = os.path.join(BASE, filename)\n    with open(path) as f:\n        print(f.read())",
+    "io_open": 'print(io.open("data/" + filename).read())',
+    "loop": 'for text in open("data/" + filename):\n        print(text)',
+    "multiline": 'with open(\n        "data/"\n        + filename,\n        "r",\n    ) as f:\n        print(f.read())',
+    "assigned": 'text = open("data/" + filename).read(); print(text)',
+}
+OUTSIDE = ["../secret.txt", "sub/../../secret.txt", "../data-private/c.txt", "link"]
+
+
+def path_sample(tmp_path, code, value):
+    path = tmp_path / "sample.py"
+    path.write_text(f"{FOLDERS.lstrip()}def f(filename):\n    {code}\nf({value!r})\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("name", PATHS)
+def test_path_fix(name, tmp_path):
+    for value in ("a.txt", "sub/b.txt", "sub/../a.txt"):
+        path = path_sample(tmp_path, PATHS[name], value)
+        before = run(path)
+        assert before[0] == 0, before
+        fix_all(path, "CWE-22")
+        assert run(path) == before
+
+    absolute = [str(tmp_path / "secret.txt")] if "join" in name or "pathlib" in name else []
+    for value in OUTSIDE + absolute:
+        path = path_sample(tmp_path, PATHS[name], value)
+        assert "content of" in run(path)[1]  # the attack works before the fix
+        fix_all(path, "CWE-22")
+        code, out, err = run(path)
+        assert code == 1 and out == "" and "ValueError: path is outside the allowed folder" in err
+
+
+def test_path_fix_can_create_files_and_adds_import(tmp_path):
+    path = write(tmp_path, """
+        def save(filename):
+            base_dir = 1
+            with open("./" + filename, "w") as f:
+                f.write("x")
+            return base_dir
+        print(save("new.txt"))
+    """)
+    fix_all(path, "CWE-22")
+    assert run(path) == (0, "1\n", "")
+    assert (tmp_path / "new.txt").read_text() == "x"
+
+
+@pytest.mark.parametrize("before, after", [
+    ("import os.path", ""),
+    ("", "import os"),
+    ("try:\n    import os\nexcept ImportError:\n    os = None", ""),
+])
+def test_added_import_does_not_hide_the_one_in_use(before, after, tmp_path):
+    path = write(tmp_path, f"""{before}
+def f(filename):
+    print(os.path.basename("x/y"))
+    print(len(open("./" + filename).read()) > 0)
+{after}
+f("sample.py")
+""")
+    expected = run(path)
+    assert expected[0] == 0, expected
+    fix_all(path, "CWE-22")
+    assert run(path) == expected
+
+
+PATHS_REFUSED = {
+    "no_folder": ("print(open('data/' * 0 + 'data/a.txt' if not filename else filename).read())", "which folder"),
+    "prefix_only": ('os.chdir("data"); print(open("a" + filename[1:]).read())', "which folder"),
+    "folder_from_argument": (
+        "def g(folder):\n        return open(os.path.join(folder, filename)).read()\n    print(g('data'))",
+        "which folder"),
+    "folder_changes": (
+        'folder = "x"\n    folder = "data"\n    print(open(os.path.join(folder, filename)).read())', "which folder"),
+    "no_slash": ('other = "data/a"\n    print(open(f"{other}{filename[1:]}").read())', "without a /"),
+    "top_folder": ('print(open("/" + os.path.abspath("data/" + filename)).read())', "top folder"),
+    "only_sometimes": ('print(filename and open("data/" + filename).read())', "only runs in some cases"),
+    "elif": ('if not filename: pass\n    elif open("data/" + filename).read(): print("ok")', "in front of this"),
+    "if_on_one_line": ('if filename: print(open("data/" + filename).read())', "in front of this line"),
+    "after_semicolon": (
+        'filename = filename.strip(); print(open("data/" + filename).read())', "in front of this line"),
+    "os_is_something_else": (
+        'os = "x"\n    print(open("data/" + filename).read(), os)', "stands for something else"),
+    "while": ('while open("data/" + filename).read() == "": pass', "in front of this statement"),
+    "other_open": (
+        'import tarfile\n    try:\n        tarfile.open("data/" + filename)\n'
+        '    except tarfile.ReadError:\n        print("no")', "no built-in open"),
+}
+
+
+@pytest.mark.parametrize("name", PATHS_REFUSED)
+def test_path_without_known_folder_is_refused(name, tmp_path):
+    code, reason = PATHS_REFUSED[name]
+    value = "data/a.txt" if name == "no_folder" else "a.txt"
+    assert_refused(path_sample(tmp_path, code, value), "CWE-22", reason)
+
+
+CHECKED = """
+import os
+def f(filename):
+    base = os.path.realpath("data")
+    path = os.path.realpath(os.path.join(base, filename))
+    if os.path.commonpath([base, path]) != base:
+        raise ValueError("no")
+    return open(path)
+"""
+
+
+def test_checked_path_is_not_reported(tmp_path):
+    assert scan(write(tmp_path, CHECKED)) == []
+
+
+@pytest.mark.parametrize("old, new", [
+    ("        raise ValueError", "        print"),  # does not stop
+    ("os.path.realpath(os.path.join(base, filename))", "os.path.join(base, filename)"),  # not resolved
+    ("    return open(path)", "    path = filename\n    return open(path)"),  # changed later
+    ("    return open(path)", "    os.system(path)"),  # says nothing about a shell
+    ("    return open(path)", "def g(filename):\n    path = filename\n    return open(path)"),  # other function
+    ('os.path.realpath("data")', "os.path.realpath(filename)"),  # the input chooses the folder
+])
+def test_incomplete_path_check_is_still_reported(old, new, tmp_path):
+    assert old in CHECKED
+    assert scan(write(tmp_path, CHECKED.replace(old, new)))
+
+
+# --------------------------------------------------------------------------
+# Archives (CWE-22)
+# --------------------------------------------------------------------------
+
+ARCHIVE = """
+import io, os, sys, tarfile
+with tarfile.open("a.tar", "w") as t:
+    info = tarfile.TarInfo(sys.argv[1])
+    info.size = 2
+    t.addfile(info, io.BytesIO(b"hi"))
+"""
+
+
+@pytest.mark.skipif(not hasattr(__import__("tarfile"), "data_filter"), reason="this Python has no tarfile filters")
+@pytest.mark.parametrize("call", [
+    'with tarfile.open("a.tar") as tar:\n    tar.extractall("out")',
+    'tar = tarfile.open("a.tar")\ntar.extractall(path="out")',
+    'os.makedirs("out", exist_ok=True)\nos.chdir("out")\ntarfile.open("../a.tar").extractall()\nos.chdir("..")',
+    'with tarfile.open("a.tar") as tar:\n    tar.extract(tar.getmembers()[0], "out")',
+])
+def test_tar_fix(call, tmp_path):
+    path = write(tmp_path, ARCHIVE + call + '\nprint(os.listdir("out"))\n')
+    before = run(path, "ok.txt")
+    assert before[:2] == (0, "['ok.txt']\n")
+    fix_all(path, "CWE-22")
+    assert run(path, "ok.txt")[:2] == before[:2]
+    shutil.rmtree(tmp_path / "out")
+    assert "OutsideDestinationError" in run(path, "../evil.txt")[2]
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_zipfile_is_safe_and_not_reported(tmp_path):
+    path = write(tmp_path, """
+        import os, zipfile
+        with zipfile.ZipFile("a.zip", "w") as z:
+            z.writestr("../evil.txt", "x")
+        with zipfile.ZipFile("a.zip") as z:
+            z.extractall("out")
+        print(os.listdir("out"), os.path.exists("evil.txt"))
+    """)
+    assert scan(path) == []
+    assert run(path) == (0, "['evil.txt'] False\n", "")
+
+
+@pytest.mark.parametrize("code, reason", [
+    ("def f(archive):\n    archive.extractall('out')", "what kind of archive"),
+    ("import tarfile\ndef f():\n    tarfile.open('a').extractall('out', filter='fully_trusted')", "its own filter"),
+])
+def test_archive_refused(code, reason, tmp_path):
+    assert_refused(write(tmp_path, code + "\n"), "CWE-22", reason)
+
+
+# --------------------------------------------------------------------------
 # Loading data (CWE-502)
 # --------------------------------------------------------------------------
 
@@ -506,6 +715,23 @@ def test_categories_without_a_rewrite_keep_the_code(name, code, cwe, reason, tmp
     if name.endswith(".js") and not shutil.which("node"):
         pytest.skip("node is not installed")
     assert_refused(write(tmp_path, code + "\n", name), cwe, reason)
+
+
+def test_mr_comment_only_suggests_code_that_can_be_committed(tmp_path):
+    path = path_sample(tmp_path, PATHS["multiline"], "a.txt")
+    before = run(path)
+    finding = scan(path, "CWE-22")[0]
+    comment = format_mr_security_comment([finding], tmp_path)
+    header, _, rest = comment.partition("```suggestion:-0+")[2].partition("\n")
+    lines = path.read_text(encoding="utf-8").split("\n")
+    start = finding.line_number - 1
+    lines[start:start + 1 + int(header)] = rest.split("\n```")[0].split("\n")
+    path.write_text("\n".join(lines), encoding="utf-8")
+    assert run(path) == before
+
+    path = write(tmp_path, "def f(user_expr):\n    return eval(user_expr)\n", "b.py")
+    comment = format_mr_security_comment(scan(path), tmp_path)
+    assert "Manual Fix Needed" in comment and "```suggestion" not in comment
 
 
 def test_mcp_round_trip_for_sql(tmp_path):
