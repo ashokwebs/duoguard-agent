@@ -13,6 +13,7 @@ from duoguard.other_fixes import advice_only, rewrite_load_call, rewrite_python_
 from duoguard.reachability import Finding
 from duoguard.shell_fix import rewrite_shell_calls
 from duoguard.source_edit import CannotRewrite, Rewrite, indent_of
+from duoguard.sql_fix import rewrite_sql_call
 
 SCRIPT_FILES = {".js", ".ts"}
 OTHER_FILES = {".json", ".env", ".yaml", ".yml", ".rs", ".go"}
@@ -104,6 +105,8 @@ class RemediationEngine:
             return rewrite_python_secret(source, line)
         if finding.cwe == "CWE-78":
             return rewrite_shell_calls(source, line)
+        if finding.cwe == "CWE-89":
+            return rewrite_sql_call(source, line)
         if finding.cwe == "CWE-502":
             return rewrite_load_call(source, line)
         raise advice_only(finding.cwe, suffix)

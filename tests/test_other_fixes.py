@@ -14,6 +14,7 @@ import textwrap
 
 import pytest
 
+from duoguard.mcp_server import handle_tool_call
 from duoguard.reachability import ReachabilityAnalyzer
 from duoguard.remediation import RemediationEngine
 
@@ -78,6 +79,199 @@ def assert_refused(path, cwe, reason, runs=True):
         assert before[0] == 0, before
         assert run(path) == before
     return fix
+
+
+# --------------------------------------------------------------------------
+# SQL (CWE-89)
+# --------------------------------------------------------------------------
+
+DATABASE = """
+import {driver}
+con = {driver}.connect(":memory:")
+cur = con.cursor()
+cur.executescript('''
+    CREATE TABLE users (id INTEGER, name TEXT, note TEXT);
+    INSERT INTO users VALUES (1, 'ann', '100% sure?'), (2, 'bob', 'it''s'), (3, 'O''Neil', 'x');
+''')
+def show():
+    print(cur.fetchall(), con.execute("SELECT * FROM users").fetchall())
+"""
+
+# Stands in for the PostgreSQL and MySQL drivers: %s and %% like them, on top of sqlite3.
+FORMAT_DRIVER = """
+import re, sqlite3
+class Cursor(sqlite3.Cursor):
+    def execute(self, query, params=None):
+        if params is None:
+            return super().execute(query)
+        assert not re.search("%(?![s%])", re.sub("%%", "", query)), query
+        return super().execute(re.sub("%[s%]", lambda m: {"%s": "?", "%%": "%"}[m[0]], query), params)
+class Connection(sqlite3.Connection):
+    def cursor(self):
+        return super().cursor(Cursor)
+    def execute(self, *args):
+        return self.cursor().execute(*args)
+def connect(path):
+    return sqlite3.connect(path, factory=Connection)
+"""
+
+QUOTED_ATTACK = "x' OR '1'='1"
+BARE_ATTACK = "0 OR 1=1"
+
+SQL = {  # call, harmless inputs, attack
+    "fstring_quoted": (
+        "cur.execute(f\"SELECT * FROM users WHERE name = '{user_input}'\")", ["ann", "nobody", ""], QUOTED_ATTACK),
+    "fstring_bare": (
+        'cur.execute(f"SELECT * FROM users WHERE id = {user_input}")', [1, "2", 99], BARE_ATTACK),
+    "concat": (
+        "cur.execute(\"SELECT * FROM users WHERE name = '\" + user_input + \"' ORDER BY id\")", ["ann"],
+        "x' OR 1=1 --"),
+    "concat_str": (
+        'cur.execute("SELECT * FROM users WHERE id = " + str(user_input))', [1, "2"], BARE_ATTACK),
+    "percent": (
+        "cur.execute(\"SELECT * FROM users WHERE id < %d AND name = '%s'\" % (5, user_input))", ["ann"], QUOTED_ATTACK),
+    "format": (
+        'cur.execute("SELECT * FROM users WHERE id = {}".format(user_input))', [1], BARE_ATTACK),
+    "repr_quotes": (
+        'cur.execute(f"SELECT * FROM users WHERE name = {user_input!r}")', ["ann"], None),
+    "like": (
+        "cur.execute(f\"SELECT * FROM users WHERE note NOT LIKE '%?' AND name LIKE '%{user_input}%'\")", ["o", "b"],
+        "x' OR '1'='1' OR name LIKE '"),
+    "limit": (
+        'cur.execute(f"SELECT * FROM users ORDER BY id LIMIT {user_input} OFFSET {1}")', [1, "2"], None),
+    "in_list": (
+        'cur.execute(f"SELECT * FROM users WHERE id IN ({user_input}, {77})")', [1, "2"], "0) OR id IN (1"),
+    "between": (
+        'cur.execute(f"SELECT * FROM users WHERE id BETWEEN {4} AND {user_input}")', [9, "9"], "0 OR 1=1"),
+    "function": (
+        "cur.execute(f\"SELECT * FROM users WHERE LOWER(name) = LOWER('{user_input}')\")", ["ANN"], "x') OR ('1'='1"),
+    "insert": (
+        "cur.execute(f\"INSERT INTO users (id, note, name) VALUES ({7}, 'it''s', '{user_input}')\")",
+        ["eve", "a b"], "x'), (8, 'y', 'evil"),
+    "update": (
+        "cur.execute(f\"UPDATE users SET note = '{user_input}' WHERE id = {1};\")", ["new"], "x', name = 'evil"),
+    "delete": (
+        'cur.execute(f"DELETE FROM users WHERE id = {user_input}")', [1, "2"], BARE_ATTACK),
+    "connection": (
+        "cur = con.execute(f\"SELECT * FROM users WHERE name = '{user_input}'\"); print(cur.fetchall())",
+        ["ann"], QUOTED_ATTACK),
+    "chained": (
+        "print(cur.execute(f\"SELECT * FROM users WHERE name = '{user_input}'\").fetchall())", ["ann"], QUOTED_ATTACK),
+    "variable": (
+        "query = f\"SELECT * FROM users WHERE name = '{user_input}'\"\n    cur.execute(query)", ["ann"], QUOTED_ATTACK),
+    "multiline_text": (
+        "cur.execute(f\"\"\"\n        SELECT *\n        FROM users\n        WHERE name = '{user_input}'\n    \"\"\")",
+        ["ann"], QUOTED_ATTACK),
+    "multiline_call": (
+        "cur.execute(\n        \"SELECT * FROM users \"\n        f\"WHERE name = '{user_input}'\",\n    )",
+        ["ann"], QUOTED_ATTACK),
+    "double_quotes": (
+        "cur.execute(f'SELECT * FROM users WHERE \"name\" = \"{user_input}\"')", ["ann"], 'x" OR "1"="1'),
+    "existing_parameters": (
+        "cur.execute(f\"SELECT * FROM users WHERE id > MARK AND name = '{user_input}' AND note LIKE LIKE_ALL\", (0,))",
+        ["ann"], "x' OR '1'='1' OR name = '"),
+}
+
+
+def sql_sample(tmp_path, call, driver, value):
+    if driver != "sqlite3":
+        write(tmp_path, FORMAT_DRIVER, f"{driver}.py")
+    mark, like_all = ("?", "'%'") if driver == "sqlite3" else ("%s", "'%%'")
+    call = call.replace("MARK", mark).replace("LIKE_ALL", like_all)
+    path = tmp_path / "sample.py"
+    path.write_text(
+        DATABASE.replace("{driver}", driver).lstrip("\n")
+        + f"def f(user_input):\n    {call}\n    show()\nf({value!r})\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("driver", ["sqlite3", "psycopg2"])
+@pytest.mark.parametrize("name", SQL)
+def test_sql_fix(name, driver, tmp_path):
+    call, harmless, attack = SQL[name]
+    if name == "double_quotes" and driver == "psycopg2":  # PostgreSQL: "x" is always a name
+        assert_refused(sql_sample(tmp_path, call, driver, "ann"), "CWE-89", "column name")
+        return
+
+    for value in harmless:
+        path = sql_sample(tmp_path, call, driver, value)
+        before = run(path)
+        assert before[0] == 0, before
+        fix_all(path, "CWE-89")
+        assert run(path) == before
+        assert ("%s" in path.read_text(encoding="utf-8")) == (driver == "psycopg2")
+
+    if attack:
+        # Now the attack is an ordinary value: it has the same effect as any unknown name or number.
+        unknown = "nobody" if isinstance(harmless[0], str) else 99
+        expected = run(sql_sample(tmp_path, call, driver, unknown))[1]
+        path = sql_sample(tmp_path, call, driver, attack)
+        attacked = run(path)
+        assert attacked[0] == 0 and attacked[1].replace(repr(attack), repr(unknown)) != expected
+        fix_all(path, "CWE-89")
+        fixed = run(path)
+        assert fixed[0] == 0 and fixed[1].replace(repr(attack), repr(unknown)) == expected
+
+
+def test_sql_limit_rejects_text(tmp_path):
+    path = sql_sample(tmp_path, SQL["limit"][0], "sqlite3", "1; DROP TABLE users")
+    fix_all(path, "CWE-89")
+    assert "ValueError" in run(path)[2]
+
+
+SQL_REFUSED = {
+    "table": ('cur.execute(f"SELECT * FROM {user_input}")', "users", "table name"),
+    "column": ('cur.execute(f"SELECT {user_input} FROM users")', "name", "column name"),
+    "where_column": ('cur.execute(f"SELECT * FROM users WHERE {user_input} = 1")', "id", "column name"),
+    "order_by": ('cur.execute(f"SELECT * FROM users ORDER BY {user_input}")', "id", "column name"),
+    "direction": ('cur.execute(f"SELECT * FROM users ORDER BY id {user_input}")', "DESC", "piece of SQL"),
+    "column_and_value": (
+        'cur.execute(f"SELECT * FROM users WHERE {user_input} = \'{1}\'")', "id", "column name"),
+    "insert_columns": ('cur.execute(f"INSERT INTO users ({user_input}) VALUES (1)")', "id", "column name"),
+    "part_of_name": ('cur.execute(f"SELECT * FROM {user_input}s")', "user", "table name"),
+    "quoted_name": ('cur.execute(f"SELECT * FROM `{user_input}`")', "users", "table name"),
+    "arithmetic": ('cur.execute(f"SELECT * FROM users WHERE id = {user_input} + 1")', "1", "piece of SQL"),
+    "in_unknown_number": (
+        'cur.execute(f"SELECT * FROM users WHERE id IN ({user_input})")', "1, 2", "IN (...)"),
+    "column_in_variable": (
+        'other = "id"; cur.execute(f"SELECT * FROM users WHERE id = {other} AND name <> \'{user_input}\'")', "x",
+        "piece of SQL"),
+    "whole_query": ("cur.execute(user_input)", "SELECT 1", "not certain"),
+    "built_in_steps": (
+        'q = "SELECT * FROM users"; q = q + f" WHERE id = {user_input}"; cur.execute(q)', "1", "not certain"),
+    "value_changes": (
+        'q = f"SELECT * FROM users WHERE id = {user_input}"; user_input = 2; cur.execute(q)', "1", "may change"),
+    "value_with_effect": (
+        'it = iter([1, 2]); q = f"SELECT * FROM users WHERE id = {next(it)} AND id = {user_input}"; cur.execute(q)',
+        "1", "may change"),
+    "already_escaped": (
+        "cur.execute(\"SELECT * FROM users WHERE name = '%s'\" % user_input.replace(\"'\", \"''\"))", "O'Neil",
+        "already escaped"),
+    "list_changes": (
+        'ids = [1, user_input]; q = f"SELECT * FROM users WHERE id = {ids[0]}"; ids.pop(0); cur.execute(q)', "2",
+        "may change"),
+    "comment": ('cur.execute(f"SELECT * FROM users WHERE id = {user_input} -- note")', "1", "comment"),
+    "pragma": ('cur.execute(f"PRAGMA table_info({user_input})")', "users", "PRAGMA"),
+    "named_parameters": (
+        'cur.execute(f"SELECT * FROM users WHERE id = :id AND id = {user_input}", {"id": 1})', "1",
+        "already passes parameters"),
+}
+
+
+@pytest.mark.parametrize("name", SQL_REFUSED)
+def test_sql_that_cannot_be_bound_is_refused(name, tmp_path):
+    call, value, reason = SQL_REFUSED[name]
+    assert_refused(sql_sample(tmp_path, call, "sqlite3", value), "CWE-89", reason)
+
+
+def test_sql_needs_a_known_driver(tmp_path):
+    path = write(tmp_path, """
+        def f(cursor, user_id):
+            cursor.execute(f"SELECT * FROM users WHERE id = {user_id}")
+    """)
+    assert_refused(path, "CWE-89", "which database driver")
+    path.write_text("import sqlalchemy, sqlite3\n" + path.read_text(encoding="utf-8"), encoding="utf-8")
+    assert_refused(path, "CWE-89", "which database driver", runs=False)
 
 
 # --------------------------------------------------------------------------
@@ -312,3 +506,18 @@ def test_categories_without_a_rewrite_keep_the_code(name, code, cwe, reason, tmp
     if name.endswith(".js") and not shutil.which("node"):
         pytest.skip("node is not installed")
     assert_refused(write(tmp_path, code + "\n", name), cwe, reason)
+
+
+def test_mcp_round_trip_for_sql(tmp_path):
+    path = sql_sample(tmp_path, SQL["multiline_call"][0], "sqlite3", "ann")
+    before = run(path)
+    finding = handle_tool_call("duoguard_scan_path", {"path": str(path)})["findings"][0]
+    fix = handle_tool_call("duoguard_generate_remediation", {
+        "file_path": str(path), "line_number": finding["line_number"],
+        "cwe": finding["cwe"], "code_snippet": finding["code_snippet"],
+    })
+    assert handle_tool_call("duoguard_apply_patch", {
+        "file_path": str(path), "line_number": fix["original_line"],
+        "replacement_code": fix["replacement_code"], "end_line": fix["end_line"],
+    })["success"]
+    assert run(path) == before
