@@ -1,6 +1,5 @@
 # 🦊 DuoGuard: Autonomous DevSecOps & AST Taint Analysis Agent for GitLab Duo
 
-[![CI Pipeline](https://img.shields.io/badge/gitlab--ci-passing-brightgreen.svg)](#)
 [![Python Version](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](#)
 [![GitLab SAST](https://img.shields.io/badge/gitlab--sast-schema%20v15.0.4-orange.svg)](#)
 [![MCP Protocol](https://img.shields.io/badge/MCP-2024--11--05-blueviolet.svg)](#)
@@ -10,7 +9,7 @@
 
 DuoGuard transforms static application security testing (SAST) from a noisy, passive warning emitter into an active, autonomous **DevSecOps engineer** inside your GitLab CI/CD pipelines.
 
-By synthesizing **semantic Abstract Syntax Tree (AST) taint tracking** with **reachability verification**, DuoGuard differentiates between safe sanitized inputs and unescaped exploitable flows with **zero false-positive alert fatigue**, automatically generates unified diff patches, and publishes compliant GitLab SAST reports for native merge request security dashboards.
+By synthesizing **semantic Abstract Syntax Tree (AST) taint tracking** with **reachability verification**, DuoGuard tells sanitized inputs apart from exploitable flows to cut down on false alarms, automatically generates unified diff patches, and publishes compliant GitLab SAST reports for native merge request security dashboards.
 
 ---
 
@@ -56,7 +55,7 @@ By synthesizing **semantic Abstract Syntax Tree (AST) taint tracking** with **re
    - Parses the language Abstract Syntax Tree to trace untrusted inputs through variable reassignments, string interpolations, and function invocations.
    - Accurately identifies when inputs reach dangerous sinks: `os.system`, `subprocess(shell=True)`, `cursor.execute()`, `open()`, and `pickle.loads()`.
 
-2. **Zero False-Positive Reachability Pruning:**
+2. **Reachability Pruning:**
    - Detects sanitization calls (`shlex.quote()`, `os.path.basename()`, `int()`, parameterized queries `cursor.execute(sql, (param,))`, array execution `subprocess.run(["cmd", arg])`).
    - If input is properly escaped or parameterized, the reachability score is set to `0.0%` and the alert is pruned—preventing developer alert fatigue.
 
@@ -130,7 +129,7 @@ duoguard-ast-sast:
   stage: security
   image: python:3.13-slim
   script:
-    - pip install duoguard-agent
+    - pip install https://github.com/ashokwebs/duoguard-agent/archive/refs/heads/main.tar.gz
     - python -m duoguard.cli scan . --format gitlab-sast -o gl-sast-report.json --post-mr
   artifacts:
     reports:
@@ -171,14 +170,14 @@ Connect DuoGuard to GitLab Duo or any MCP-compatible conversational client:
 
 ---
 
-## 🧪 Zero False-Positive Benchmark
+## 🧪 Sample App Results
 
-We benchmarked DuoGuard against naive pattern matching on [`test-fixtures/sample_app`](test-fixtures/sample_app/):
+DuoGuard was compared with simple pattern matching on the two files in [`test-fixtures/sample_app`](test-fixtures/sample_app/). This is a small sample, so it does not show how DuoGuard performs on real projects.
 
-| Test File | Pattern-Matching Flaws | DuoGuard Verified Reachable | False-Positive Rate |
+| Test File | Pattern Matches | Reported by DuoGuard | Result |
 | :--- | :--- | :--- | :--- |
-| `vulnerable_app.py` | 7 | **7 (100% Detected)** | 0% Missed |
-| `safe_app.py` (sanitized) | 6 | **0 (Zero False Alarms)** | **0% False Positives** |
+| `vulnerable_app.py` | 7 | 7 | All 7 found |
+| `safe_app.py` (sanitized) | 6 | 0 | No false alarms |
 
 ---
 
