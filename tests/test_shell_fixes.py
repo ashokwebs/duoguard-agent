@@ -230,6 +230,68 @@ SAME_BEHAVIOUR = {
             print(p.communicate()[0], p.returncode)
         f("bob")
     """,
+    "system_imported_by_name": """
+        from os import system
+        def f(user_input):
+            if system("echo hi " + user_input) == 0:
+                print("ok")
+        f("bob")
+    """,
+    "system_imported_as": """
+        import os as operating_system
+        from os import system as sh
+        def f(user_input):
+            sh(f"echo one {user_input}")
+            operating_system.system(f"echo two {user_input}")
+        f("bob")
+    """,
+    "system_imported_in_function": """
+        def f(name):
+            from os import system
+            system("echo " + name)
+        f("bob")
+    """,
+    "subprocess_imported_below": """
+        import os
+        def f(user_input):
+            subprocess.run(["echo", "one"])
+            os.system("echo two " + user_input)
+        import subprocess
+        f("bob")
+    """,
+    "run_imported_by_name": """
+        from subprocess import run, check_output as out
+        def f(user_input):
+            run(f"echo hi {user_input}", shell=True)
+            print(out("echo hi " + user_input, shell=True))
+        f("bob")
+    """,
+    "subprocess_imported_as": """
+        import subprocess as sp
+        def f(user_input):
+            sp.run(f"echo hi {user_input}", shell=True)
+            print(sp.Popen("echo hi", shell=True, stdout=sp.PIPE).communicate())
+        f("bob")
+    """,
+    "check_call": """
+        import subprocess
+        def f(user_input):
+            print(subprocess.check_call(f"echo hi {user_input}", shell=True))
+            try:
+                subprocess.check_call("false", shell=True)
+            except subprocess.CalledProcessError as e:
+                print(e.returncode)
+        f("bob")
+    """,
+    "shlex_imported_as": """
+        import os
+        import shlex as lex
+        from shlex import join
+        def f(user_input):
+            os.system("echo " + lex.quote(user_input))
+            os.system("echo " + join([user_input, "x"]))
+        f("two  words")
+    """,
     "args_keyword": """
         import subprocess
         subprocess.run(shell=True, args="echo hello")
@@ -260,11 +322,35 @@ def test_fixed_code_behaves_like_the_original(name, tmp_path):
     'subprocess.call(f"echo hi {user_input}", shell=True)',
     'print(subprocess.check_output(f"echo hi {user_input}", shell=True, text=True), end="")',
     'subprocess.Popen(f"echo hi {user_input}", shell=True).wait()',
+    'subprocess.check_call(f"echo hi {user_input}", shell=True)',
+    'from os import system; system(f"echo hi {user_input}")',
+    'from subprocess import run; run(f"echo hi {user_input}", shell=True)',
+    'import subprocess as sp; sp.run(f"echo hi {user_input}", shell=True)',
 ])
 def test_user_input_stays_one_argument(call, tmp_path):
     path = write(tmp_path, f"import os, subprocess\ndef f(user_input):\n    {call}\nf({NASTY!r})\n")
     fix_all(path)
     assert run_file(path) == (0, f"hi {NASTY}\n", "")
+
+
+@pytest.mark.parametrize("code", [
+    "from platform import system\nif system() == 'Linux': print(1)",
+    "def system(user_cmd): return user_cmd\nsystem('echo hi')",
+    "from os import system\ndef f(system, user_cmd): return system(user_cmd)",
+    "from os import system\ndef system(user_cmd): return user_cmd\nsystem('x')",
+    "from .tools import run\ndef f(user_cmd): run(user_cmd, shell=True)",
+    "from fabric import run\ndef f(user_cmd): run(user_cmd, shell=True)",
+    "class Job:\n    def run(self, user_cmd, shell): pass\nJob().run('x', shell=True)",
+    "from subprocess import run\ndef f(user_input): run(['echo', user_input])",
+    "from subprocess import run\ndef f(user_input): run(['echo', user_input], shell=False)",
+    "from subprocess import run\ndef f(user_args): run(user_args, check=True)",
+    "import subprocess as sp\ndef f(user_args): sp.run(user_args)",
+    "import subprocess\ndef f(user_args): subprocess.check_call(['echo'] + user_args)",
+    "import subprocess\ndef f(cmd): subprocess.check_call(cmd)",
+    "import asyncio as os\nos.run(main(), debug=True)",
+])
+def test_safe_calls_with_similar_names_are_not_reported(code, tmp_path):
+    assert shell_findings(write(tmp_path, code + "\n")) == []
 
 
 def test_spaces_in_user_input_do_not_add_arguments(tmp_path):

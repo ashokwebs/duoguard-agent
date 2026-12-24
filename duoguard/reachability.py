@@ -7,7 +7,7 @@ false positives and score true exploitability.
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from duoguard.ast_engine import analyze_python_ast, TaintFlowFinding
+from duoguard.ast_engine import analyze_python_ast, renamed_system_lines, TaintFlowFinding
 from duoguard.patterns import VULNERABILITY_CATALOG
 
 IGNORE_DIRS = {
@@ -86,6 +86,7 @@ class ReachabilityAnalyzer:
 
         # 2. Pattern & Secret Analysis for Multi-language support
         lines = content.splitlines()
+        system_lines = renamed_system_lines(content) if ext == ".py" else set()
         for rule in VULNERABILITY_CATALOG:
             if ext not in rule["exts"]:
                 continue
@@ -96,7 +97,7 @@ class ReachabilityAnalyzer:
                 if stripped.startswith(("#", "//", "/*", "*")):
                     continue
 
-                if rule["regex"].search(line):
+                if rule["regex"].search(line) or (rule["id"] == "DUO-INJ-001" and idx in system_lines):
                     # Check if already covered by AST finding at the exact same line
                     if any(f.line_number == idx and f.cwe == rule["cwe"] for f in findings):
                         continue

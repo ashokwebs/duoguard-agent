@@ -56,7 +56,7 @@ VULNERABILITY_CATALOG: List[Dict[str, Any]] = [
         "cwe": "CWE-78",
         "severity": "CRITICAL",
         "cvss": 9.8,
-        "regex": re.compile(r"""(?:subprocess\.(?:Popen|run|call|check_output)\s*\([^)]*shell\s*=\s*True|os\.system\s*\()"""),
+        "regex": re.compile(r"""(?:subprocess\.(?:Popen|run|call|check_call|check_output)\s*\([^)]*shell\s*=\s*True|os\.system\s*\()"""),
         "exts": {".py"},
         "description": "Unescaped command execution invoking system shell, allowing arbitrary remote code execution.",
     },

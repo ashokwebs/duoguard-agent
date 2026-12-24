@@ -7,12 +7,15 @@ distinguishing between sanitized and unescaped data flows.
 import ast
 from typing import List, Dict, Any, Set, Optional
 from dataclasses import dataclass, field
+from duoguard.shell_fix import is_shell_call
+from duoguard.source_edit import Context, dotted_name
 
 DANGEROUS_SINKS = {
     "os.system": {"cwe": "CWE-78", "severity": "CRITICAL", "name": "OS Command Execution"},
     "subprocess.Popen": {"cwe": "CWE-78", "severity": "CRITICAL", "name": "Subprocess Execution"},
     "subprocess.run": {"cwe": "CWE-78", "severity": "CRITICAL", "name": "Subprocess Execution"},
     "subprocess.call": {"cwe": "CWE-78", "severity": "CRITICAL", "name": "Subprocess Execution"},
+    "subprocess.check_call": {"cwe": "CWE-78", "severity": "CRITICAL", "name": "Subprocess Execution"},
     "subprocess.check_output": {"cwe": "CWE-78", "severity": "CRITICAL", "name": "Subprocess Execution"},
     "eval": {"cwe": "CWE-94", "severity": "HIGH", "name": "Code Evaluation"},
     "exec": {"cwe": "CWE-94", "severity": "HIGH", "name": "Code Execution"},
@@ -59,13 +62,14 @@ class TaintFlowFinding:
 
 
 class PythonASTTaintAnalyzer(ast.NodeVisitor):
-    def __init__(self, source_code: str, filename: str = "<unknown>"):
+    def __init__(self, source_code: str, filename: str = "<unknown>", context: Optional[Context] = None):
         self.source_code = source_code
         self.lines = source_code.splitlines()
         self.filename = filename
         self.tainted_vars: Set[str] = set()
         self.sanitized_vars: Dict[str, str] = {}  # var_name -> sanitizer_name
         self.findings: List[TaintFlowFinding] = []
+        self.context = context or Context(ast.parse(source_code))
 
     def _get_call_name(self, node: ast.Call) -> str:
         """Resolve dotted or simple call function name."""
@@ -148,6 +152,12 @@ class PythonASTTaintAnalyzer(ast.NodeVisitor):
             if call_name == sink_key or call_name.endswith(f".{sink_key}"):
                 matched_sink = sink_key
                 break
+
+        # Shell calls under another name: `from os import system`, `import subprocess as sp`.
+        # Only real shell calls count here, since names like run() are common.
+        if not matched_sink or matched_sink == "subprocess.check_call":
+            is_shell = is_shell_call(node, self.context)
+            matched_sink = self.context.full_name(node.func) if is_shell else None
 
         if matched_sink:
             sink_meta = DANGEROUS_SINKS[matched_sink]
@@ -249,6 +259,19 @@ def analyze_python_ast(source_code: str, filename: str = "<unknown>") -> List[Ta
         tree = ast.parse(source_code, filename=filename)
     except SyntaxError:
         return []
-    analyzer = PythonASTTaintAnalyzer(source_code, filename=filename)
+    analyzer = PythonASTTaintAnalyzer(source_code, filename=filename, context=Context(tree))
     analyzer.visit(tree)
     return analyzer.findings
+
+
+def renamed_system_lines(source_code: str) -> Set[int]:
+    """Lines that call os.system() under another name, which the line patterns cannot see."""
+    try:
+        context = Context(ast.parse(source_code))
+    except (SyntaxError, ValueError):
+        return set()
+    return {
+        node.lineno for node in ast.walk(context.tree)
+        if isinstance(node, ast.Call) and context.full_name(node.func) == "os.system"
+        and dotted_name(node.func) != "os.system"
+    }

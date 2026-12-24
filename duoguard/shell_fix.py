@@ -13,9 +13,14 @@ to do by hand.
 
 import ast
 import re
-import string
-from dataclasses import dataclass
-from typing import Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import List, Optional, Tuple
+
+from duoguard.source_edit import (
+    CannotRewrite, Context, Edit, Hole, Part, Rewrite, UnreadableText, assigned_values,
+    dotted_name, render, span, starts_statement, text_parts,
+)
+
+Word = List[Part]
 
 SUBPROCESS_FUNCS = {"run", "call", "check_call", "check_output", "Popen"}
 
@@ -37,6 +42,8 @@ SHELL_FORWARDERS = {"ssh", "watch", "parallel"}
 
 # Programs that run the program named by their first argument.
 PROGRAM_WRAPPERS = {"sudo", "doas", "env", "nohup", "setsid", "xargs"}
+
+SUMMARY = "Replaced the shell command with a list of arguments, so no shell reads the values."
 
 STATUS_DECODERS = {
     "WEXITSTATUS", "WIFEXITED", "WIFSIGNALED", "WTERMSIG", "WIFSTOPPED",
@@ -69,57 +76,13 @@ SHELL_FEATURES = {
 }
 
 
-class CannotRewrite(Exception):
-    """The call has no safe automatic rewrite."""
-
-    def __init__(self, reason: str, guidance: str):
-        super().__init__(reason)
-        self.reason = reason
-        self.guidance = guidance
-
-
-@dataclass
-class ShellRewrite:
-    replacement: str  # without the indentation of the first line
-    end_line: int  # last original line covered by the replacement
-    notes: List[str]
-
-
-class Hole(NamedTuple):
-    """A Python value inserted into the command."""
-
-    value: ast.expr
-    is_str: bool = False
-    conversion: int = -1
-    format_spec: Optional[ast.expr] = None
-
-
-Part = Union[str, Hole]
-Word = List[Part]
-
-
-# --------------------------------------------------------------------------
-# Python expression -> literal text and holes
-# --------------------------------------------------------------------------
-
-def dotted_name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        base = dotted_name(node.value)
-        return f"{base}.{node.attr}" if base else ""
-    return ""
-
-
-def _mark_quote_calls(tree: ast.AST) -> None:
-    """Mark calls to the shell's quote(), not e.g. urllib.parse.quote()."""
-    names = {"shlex.quote", "pipes.quote"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in ("shlex", "pipes"):
-            names |= {a.asname or a.name for a in node.names if a.name == "quote"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and len(node.args) == 1 and dotted_name(node.func) in names:
-            node.is_shell_quote = True
+def _mark_shlex_calls(ctx: Context) -> None:
+    """Mark calls to the shell's quote() and join(), not e.g. urllib.parse.quote()."""
+    for node in ast.walk(ctx.tree):
+        if isinstance(node, ast.Call) and len(node.args) == 1:
+            name = ctx.full_name(node.func)
+            node.is_shell_quote = name in ("shlex.quote", "pipes.quote")
+            node.is_shell_join = name == "shlex.join"
 
 
 def _is_quote_call(node: ast.AST) -> bool:
@@ -135,91 +98,11 @@ def _unclear_command(detail: str) -> CannotRewrite:
 
 
 def _command_parts(node: ast.expr) -> List[Part]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
-    if isinstance(node, ast.JoinedStr):
-        parts: List[Part] = []
-        for item in node.values:
-            if isinstance(item, ast.FormattedValue):
-                parts.append(Hole(item.value, False, item.conversion, item.format_spec))
-            else:
-                parts.extend(_command_parts(item))
-        return parts
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return _concat_operand(node.left) + _concat_operand(node.right)
-    if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)
-            and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)):
-        return _percent_parts(node.left.value, node.right)
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "format" and isinstance(node.func.value, ast.Constant)
-            and isinstance(node.func.value.value, str)):
-        return _format_parts(node.func.value.value, node)
-    raise _unclear_command("the command text is not written in this call, so its arguments are unknown")
-
-
-def _concat_operand(node: ast.expr) -> List[Part]:
     try:
-        return _command_parts(node)
-    except CannotRewrite:
-        if isinstance(node, ast.Constant) or (
-            _joined_items(node) is None and _looks_like_several_words(node)
-        ):
-            raise
-        # Joined to a string with +, so it must be a string itself.
-        return [Hole(node, is_str=True)]
-
-
-def _percent_parts(template: str, right: ast.expr) -> List[Part]:
-    pieces = re.split(r"(%(?:%|(?:0\d+)?(?:\.\d+)?[sdifxX]))", template)
-    specs = [p for p in pieces[1::2] if p != "%%"]
-    if any("%" in text for text in pieces[0::2]):
-        raise _unclear_command("the command uses a % format that DuoGuard does not read")
-    values = right.elts if isinstance(right, ast.Tuple) else [right]
-    if len(specs) != len(values) or any(isinstance(v, ast.Starred) for v in values):
-        raise _unclear_command("the % format and its values do not match one to one")
-    parts: List[Part] = []
-    remaining = iter(values)
-    for index, piece in enumerate(pieces):
-        if index % 2 == 0:
-            parts.append(piece)
-        elif piece == "%%":
-            parts.append("%")
-        elif piece == "%s":
-            parts.append(Hole(next(remaining)))
-        else:
-            value = ast.Tuple(elts=[next(remaining)], ctx=ast.Load())
-            parts.append(Hole(ast.BinOp(ast.Constant(piece), ast.Mod(), value), is_str=True))
-    return parts
-
-
-def _format_parts(template: str, call: ast.Call) -> List[Part]:
-    unclear = _unclear_command("the command uses a .format() call that DuoGuard does not read")
-    by_name = {kw.arg: kw.value for kw in call.keywords}
-    if None in by_name or any(isinstance(a, ast.Starred) for a in call.args):
-        raise unclear
-    parts: List[Part] = []
-    auto = 0
-    try:
-        fields = list(string.Formatter().parse(template))
-    except ValueError:
-        raise unclear
-    for text, name, spec, conversion in fields:
-        parts.append(text)
-        if name is None:
-            continue
-        if name == "":
-            name, auto = str(auto), auto + 1
-        if name.isdigit() and int(name) < len(call.args):
-            value = call.args[int(name)]
-        elif name in by_name:
-            value = by_name[name]
-        else:
-            raise unclear
-        if "{" in (spec or ""):
-            raise unclear
-        spec_node = ast.JoinedStr([ast.Constant(spec)]) if spec else None
-        parts.append(Hole(value, False, ord(conversion) if conversion else -1, spec_node))
-    return parts
+        return text_parts(
+            node, lambda n: _joined_items(n) is not None or not _looks_like_several_words(n))
+    except UnreadableText as err:
+        raise _unclear_command(f"the command {err}")
 
 
 # --------------------------------------------------------------------------
@@ -345,7 +228,7 @@ def _check_hole(hole: Hole, quote: str, tree: ast.AST) -> None:
     name = hole.value if items is None else items
     if not isinstance(name, ast.Name):
         return
-    for value in _assigned_values(tree, name.id):
+    for value in assigned_values(tree, name.id):
         if any(_is_quote_call(n) for n in ast.walk(value)):
             raise already_quoted
         if not quote and items is None and _looks_like_several_words(value):
@@ -354,23 +237,6 @@ def _check_hole(hole: Hole, quote: str, tree: ast.AST) -> None:
                 f"make '{name.id}' a list and add it to the argument list with "
                 f"*{name.id}",
             )
-
-
-def _assigned_values(tree: ast.AST, name: str) -> List[ast.expr]:
-    values: List[ast.expr] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-                values.append(node.value)
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
-            if isinstance(node.target, ast.Name) and node.target.id == name and node.value:
-                values.append(node.value)
-        elif isinstance(node, ast.arguments):
-            positional = node.posonlyargs + node.args
-            pairs = list(zip(reversed(positional), reversed(node.defaults)))
-            pairs += [(a, d) for a, d in zip(node.kwonlyargs, node.kw_defaults) if d]
-            values.extend(d for a, d in pairs if a.arg == name)
-    return values
 
 
 def _looks_like_several_words(value: ast.expr) -> bool:
@@ -394,7 +260,7 @@ def _joined_items(node: ast.expr) -> Optional[ast.expr]:
     """The sequence behind " ".join(items) or shlex.join(items)."""
     if not (isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords):
         return None
-    if dotted_name(node.func) == "shlex.join":
+    if getattr(node, "is_shell_join", False):
         return node.args[0]
     if (isinstance(node.func, ast.Attribute) and node.func.attr == "join"
             and isinstance(node.func.value, ast.Constant) and node.func.value.value == " "):
@@ -490,9 +356,15 @@ def _word_source(word: Word) -> str:
     return ast.unparse(ast.JoinedStr(values))
 
 
-def _argument_list(command: ast.expr, tree: ast.AST) -> Tuple[str, List[str]]:
-    words = _split_words(_command_parts(command), tree)
+def command_words(parts: List[Part], tree: ast.AST = ast.Module([], [])) -> List[Word]:
+    """Split a command like a POSIX shell. Raises CannotRewrite if it needs a shell."""
+    words = _split_words(parts, tree)
     _check_program(words)
+    return words
+
+
+def _argument_list(command: ast.expr, tree: ast.AST) -> Tuple[str, List[str]]:
+    words = command_words(_command_parts(command), tree)
     notes = []
     notes.append("A missing program now raises FileNotFoundError instead of giving exit code 127.")
     if any(isinstance(p, Hole) for w in words for p in w):
@@ -514,113 +386,56 @@ def _argument_list(command: ast.expr, tree: ast.AST) -> Tuple[str, List[str]]:
 
 
 # --------------------------------------------------------------------------
-# Context: how the exit status is used, and whether subprocess is imported
+# How the exit status is used
 # --------------------------------------------------------------------------
 
 UNUSED, TRUTH, VALUE, DECODED = range(4)
 
 
-class _Context:
-    def __init__(self, tree: ast.Module):
-        self.tree = tree
-        self.parents: Dict[ast.AST, ast.AST] = {
-            child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
-        }
-
-    def scopes(self, node: ast.AST) -> List[ast.AST]:
-        """Enclosing functions, innermost first, then the module."""
-        found = []
-        while node in self.parents:
-            node = self.parents[node]
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
-                found.append(node)
-        return found
-
-    def status_use(self, node: ast.AST, seen: Tuple[str, ...] = ()) -> int:
-        """How the os.system() result is used. A failure is 256 there but 1 in returncode."""
-        parent = self.parents.get(node)
-        if isinstance(parent, ast.Expr):
-            return UNUSED
-        if isinstance(parent, (ast.If, ast.While, ast.IfExp, ast.Assert)) and parent.test is node:
-            return TRUTH
-        if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
-            return TRUTH
-        if isinstance(parent, ast.BoolOp):
-            return max(TRUTH, self.status_use(parent, seen))
-        if isinstance(parent, ast.Compare):
-            others = [n for n in [parent.left, *parent.comparators] if n is not node]
-            if not all(isinstance(n, ast.Constant) for n in others):
-                return VALUE
-            if any(n.value != 0 for n in others):
-                return DECODED
-            return TRUTH if all(isinstance(o, (ast.Eq, ast.NotEq)) for o in parent.ops) else VALUE
-        if isinstance(parent, ast.BinOp) and not isinstance(parent.op, (ast.Add, ast.BitOr)):
-            return DECODED
-        if isinstance(parent, ast.Call) and dotted_name(parent.func).split(".")[-1] in STATUS_DECODERS:
-            return DECODED
-        targets = []
-        if isinstance(parent, ast.Assign):
-            targets = parent.targets
-        elif isinstance(parent, (ast.AnnAssign, ast.NamedExpr)):
-            targets = [parent.target]
-        if not targets:
+def _status_use(ctx: Context, node: ast.AST, seen: Tuple[str, ...] = ()) -> int:
+    """How the os.system() result is used. A failure is 256 there but 1 in returncode."""
+    parent = ctx.parents.get(node)
+    if isinstance(parent, ast.Expr):
+        return UNUSED
+    if isinstance(parent, (ast.If, ast.While, ast.IfExp, ast.Assert)) and parent.test is node:
+        return TRUTH
+    if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
+        return TRUTH
+    if isinstance(parent, ast.BoolOp):
+        return max(TRUTH, _status_use(ctx, parent, seen))
+    if isinstance(parent, ast.Compare):
+        others = [n for n in [parent.left, *parent.comparators] if n is not node]
+        if not all(isinstance(n, ast.Constant) for n in others):
             return VALUE
-        worst = self.status_use(parent, seen) if isinstance(parent, ast.NamedExpr) else UNUSED
-        for target in targets:
-            if not isinstance(target, ast.Name):
-                return VALUE
-            if target.id in seen:
-                continue
-            for use in ast.walk(self.scopes(node)[0]):
-                if isinstance(use, ast.Name) and use.id == target.id and isinstance(use.ctx, ast.Load):
-                    worst = max(worst, self.status_use(use, seen + (target.id,)))
-        return worst
-
-    def has_subprocess(self, node: ast.AST) -> bool:
-        """True if `import subprocess` has certainly run when `node` runs."""
-        def is_import(stmt: ast.AST) -> bool:
-            return isinstance(stmt, ast.Import) and any(
-                (a.asname or a.name) == "subprocess" and a.name == "subprocess" for a in stmt.names
-            )
-
-        in_function = False
-        for scope in self.scopes(node):
-            ancestors = {node}
-            current = node
-            while current is not scope:
-                current = self.parents[current]
-                ancestors.add(current)
-            if isinstance(scope, ast.Module) and in_function:
-                return any(is_import(s) for s in ast.walk(scope) if self.scopes(s)[:1] == [scope])
-            for block in ancestors:
-                for field in ("body", "orelse", "finalbody"):
-                    stmts = getattr(block, field, None)
-                    if not isinstance(stmts, list) or not any(s in ancestors for s in stmts):
-                        continue
-                    for stmt in stmts:
-                        if stmt in ancestors:
-                            break
-                        if is_import(stmt):
-                            return True
-            if any(is_import(s) for s in ast.walk(scope) if self.scopes(s)[:1] == [scope]):
-                return False  # imported in this scope, but on another path
-            in_function = True
-        return False
+        if any(n.value != 0 for n in others):
+            return DECODED
+        return TRUTH if all(isinstance(o, (ast.Eq, ast.NotEq)) for o in parent.ops) else VALUE
+    if isinstance(parent, ast.BinOp) and not isinstance(parent.op, (ast.Add, ast.BitOr)):
+        return DECODED
+    if isinstance(parent, ast.Call) and dotted_name(parent.func).split(".")[-1] in STATUS_DECODERS:
+        return DECODED
+    targets = []
+    if isinstance(parent, ast.Assign):
+        targets = parent.targets
+    elif isinstance(parent, (ast.AnnAssign, ast.NamedExpr)):
+        targets = [parent.target]
+    if not targets:
+        return VALUE
+    worst = _status_use(ctx, parent, seen) if isinstance(parent, ast.NamedExpr) else UNUSED
+    for target in targets:
+        if not isinstance(target, ast.Name):
+            return VALUE
+        if target.id in seen:
+            continue
+        for use in ast.walk(ctx.scopes(node)[0]):
+            if isinstance(use, ast.Name) and use.id == target.id and isinstance(use.ctx, ast.Load):
+                worst = max(worst, _status_use(ctx, use, seen + (target.id,)))
+    return worst
 
 
 # --------------------------------------------------------------------------
 # Call rewriting
 # --------------------------------------------------------------------------
-
-class _Edit(NamedTuple):
-    start: Tuple[int, int]
-    end: Tuple[int, int]
-    text: str
-
-
-def _span(node: ast.expr) -> Tuple[Tuple[int, int], Tuple[int, int]]:
-    return (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
-
 
 def _shell_keyword(call: ast.Call) -> Optional[ast.keyword]:
     for kw in call.keywords:
@@ -629,24 +444,25 @@ def _shell_keyword(call: ast.Call) -> Optional[ast.keyword]:
     return None
 
 
-def _is_shell_call(node: ast.AST) -> bool:
+def is_shell_call(node: ast.AST, ctx: Context) -> bool:
+    """os.system() or subprocess.*(shell=True), under any name it was imported as."""
     if not isinstance(node, ast.Call):
         return False
-    name = dotted_name(node.func)
+    name = ctx.full_name(node.func)
     if name == "os.system":
         return True
     module, _, func = name.rpartition(".")
     return module == "subprocess" and func in SUBPROCESS_FUNCS and _shell_keyword(node) is not None
 
 
-def _rewrite_call(call: ast.Call, ctx: _Context) -> Tuple[List[_Edit], List[str]]:
-    if dotted_name(call.func) == "os.system":
+def _rewrite_call(call: ast.Call, ctx: Context) -> Tuple[List[Edit], List[str]]:
+    if ctx.full_name(call.func) == "os.system":
         if len(call.args) != 1 or call.keywords:
             raise _unclear_command("os.system() is not called with one plain command")
         source, notes = _argument_list(call.args[0], ctx.tree)
-        edits = [_Edit(*_span(call.func), "subprocess.run"), _Edit(*_span(call.args[0]), source)]
+        edits = [Edit(*span(call.func), "subprocess.run"), Edit(*span(call.args[0]), source)]
         if not isinstance(ctx.parents.get(call), ast.Expr):
-            use = ctx.status_use(call)
+            use = _status_use(ctx, call)
             if use == DECODED:
                 raise CannotRewrite(
                     "the code decodes the os.system() status (a failure is 256 there, not 1)",
@@ -658,8 +474,8 @@ def _rewrite_call(call: ast.Call, ctx: _Context) -> Tuple[List[_Edit], List[str]
                     "returncode is the plain exit code (1), where os.system() returned a wait "
                     "status (256)."
                 )
-            end = _span(call)[1]
-            edits.append(_Edit(end, end, ".returncode"))
+            end = span(call)[1]
+            edits.append(Edit(end, end, ".returncode"))
         return edits, notes
 
     names = {kw.arg for kw in call.keywords}
@@ -677,7 +493,7 @@ def _rewrite_call(call: ast.Call, ctx: _Context) -> Tuple[List[_Edit], List[str]
         raise _unclear_command("the call has no command")
 
     shell_value = _shell_keyword(call).value
-    edits = [_Edit(*_span(shell_value), "False")]
+    edits = [Edit(*span(shell_value), "False")]
     if isinstance(command, (ast.List, ast.Tuple)):
         if not command.elts or _looks_like_several_words(command.elts[0]):
             raise _unclear_command("the list does not start with a plain program name")
@@ -688,37 +504,26 @@ def _rewrite_call(call: ast.Call, ctx: _Context) -> Tuple[List[_Edit], List[str]
         return edits, ["With shell=True the shell ignored every list item after the first. "
                        "They are now passed to the program."]
     source, notes = _argument_list(command, ctx.tree)
-    return edits + [_Edit(*_span(command), source)], notes
+    return edits + [Edit(*span(command), source)], notes
 
 
-def _apply_edits(source: str, edits: List[_Edit]) -> str:
-    # ast columns are UTF-8 byte offsets.
-    lines = [line.encode("utf-8") for line in source.split("\n")]
-    for edit in sorted(edits, key=lambda e: e.start, reverse=True):
-        (first, start), (last, end) = edit.start, edit.end
-        merged = lines[first - 1][:start] + edit.text.encode("utf-8") + lines[last - 1][end:]
-        lines[first - 1:last] = [merged]
-    return b"\n".join(lines).decode("utf-8")
-
-
-def rewrite_shell_calls(source: str, line: int) -> ShellRewrite:
+def rewrite_shell_calls(source: str, line: int) -> Rewrite:
     """
     Rewrite every shell call that starts on `line` of `source`.
     Raises CannotRewrite if any of them has no safe rewrite, SyntaxError if
     `source` is not valid Python.
     """
     tree = ast.parse(source)
-    _mark_quote_calls(tree)
-    ctx = _Context(tree)
-    calls = [n for n in ast.walk(tree) if _is_shell_call(n) and n.lineno == line]
+    ctx = Context(tree)
+    _mark_shlex_calls(ctx)
+    calls = [n for n in ast.walk(tree) if is_shell_call(n, ctx) and n.lineno == line]
     if not calls:
         raise _unclear_command("no os.system() or shell=True call was found on this line")
     if any(inner is not outer and inner in calls for outer in calls for inner in ast.walk(outer)):
         raise _unclear_command("one shell command is nested inside another")
 
-    source_lines = source.split("\n")
     end_line = max(c.end_lineno for c in calls)
-    edits: List[_Edit] = []
+    edits: List[Edit] = []
     notes: List[str] = []
     needs_import = False
     for call in calls:
@@ -730,34 +535,20 @@ def rewrite_shell_calls(source: str, line: int) -> ShellRewrite:
         edits += call_edits
         notes += [n for n in call_notes if n not in notes]
         needs_import = needs_import or (
-            dotted_name(call.func) == "os.system" and not ctx.has_subprocess(call))
+            ctx.full_name(call.func) == "os.system" and ctx.needs_import(
+                call, "subprocess", "import it under another name and call run([...]) from it without shell=True"))
 
-    first_line = source_lines[line - 1]
-    indent = first_line[:len(first_line) - len(first_line.lstrip())]
-    patched = _apply_edits(source, edits).split("\n")
-    kept_after = len(source_lines) - end_line
-    new_lines = patched[line - 1:len(patched) - kept_after]
-    if any(l.strip() and not l.startswith(indent) for l in new_lines):
+    before = ["import subprocess"] if needs_import else []
+    if needs_import and not starts_statement(tree, source, line):
+        fixed = render(source, line, end_line, edits, []) or ""
+        fixed = " ".join(l.strip() for l in fixed.split("\n"))
+        raise CannotRewrite(
+            "the fix needs 'import subprocess', which cannot be added at this line",
+            f"add 'import subprocess' at the top of the file and use: {fixed}",
+        )
+    replacement = render(source, line, end_line, edits, before)
+    if replacement is None:
         raise _unclear_command("the call is laid out in a way DuoGuard cannot edit")
-
     if needs_import:
-        starts_statement = not first_line.lstrip().startswith("elif") and any(
-            isinstance(n, ast.stmt) and n.lineno == line
-            and n.col_offset == len(indent.encode("utf-8")) for n in ast.walk(tree))
-        if not starts_statement:
-            fixed = " ".join(l.strip() for l in new_lines)
-            raise CannotRewrite(
-                "the fix needs 'import subprocess', which cannot be added at this line",
-                f"add 'import subprocess' at the top of the file and use: {fixed}",
-            )
-        new_lines.insert(0, indent + "import subprocess")
         notes.append("The import can be moved to the top of the file.")
-
-    # Never hand out code that does not parse.
-    try:
-        ast.parse("\n".join(source_lines[:line - 1] + new_lines + source_lines[end_line:]))
-    except SyntaxError:
-        raise _unclear_command("the call is laid out in a way DuoGuard cannot edit")
-
-    replacement = "\n".join(l[len(indent):] if l.strip() else l for l in new_lines)
-    return ShellRewrite(replacement, end_line, notes)
+    return Rewrite(replacement, end_line, notes, SUMMARY)
