@@ -57,7 +57,7 @@ By synthesizing **semantic Abstract Syntax Tree (AST) taint tracking** with **re
 
 2. **Reachability Pruning:**
    - Detects sanitization calls (`shlex.quote()`, `os.path.basename()`, `int()`, parameterized queries `cursor.execute(sql, (param,))`, array execution `subprocess.run(["cmd", arg])`).
-   - If input is properly escaped or parameterized, the reachability score is set to `0.0%` and the alert is pruned—preventing developer alert fatigue.
+   - If input is properly escaped or parameterized, the alert is not reported.
 
 3. **Native GitLab SAST Specification (v15.0.4):**
    - Directly emits `gl-sast-report.json` conforming to GitLab's official schema.
@@ -71,7 +71,7 @@ By synthesizing **semantic Abstract Syntax Tree (AST) taint tracking** with **re
      - `duoguard_apply_patch`: Disk-level auto-repair.
 
 5. **Automated GitLab Duo Code Suggestions:**
-   - Outputs GitLab-compatible ````suggestion:-0+0```` code diffs for instant one-click commits inside Merge Request review threads.
+   - Outputs GitLab-compatible ````suggestion:-0+N```` blocks (N more lines are replaced) for instant one-click commits inside Merge Request review threads.
 
 ### Shell command fixes (Python)
 
@@ -88,6 +88,20 @@ rc = subprocess.run(["echo", "hi", str(user_input)]).returncode
 - Each inserted value becomes exactly one argument, so it cannot add commands or extra arguments. A value that starts with `-` can still be read as an option by the program, so validate it.
 - Pipes, redirects, `&&`, `;`, `$VAR`, wildcards, shell builtins such as `cd`, and commands built somewhere else are **not** rewritten. DuoGuard says why, explains how to fix the call by hand, and leaves the code as it is (`auto_fixable` is `false`).
 - Commands are read with POSIX shell rules. Commands written for Windows `cmd.exe` need a manual check.
+
+### Other fixes
+
+DuoGuard only suggests a fix when the code shows that it fits. Otherwise it says why and how to fix the code by hand.
+
+| Finding | Suggested fix | Not rewritten |
+| :--- | :--- | :--- |
+| SQL query (Python) | Values become bind parameters, with `?` or `%s` for the imported driver | Table and column names, `IN (...)` with an unknown number of values, files that do not import the driver |
+| `open()` (Python) | The path is resolved and must be inside the base folder | Paths whose base folder is not visible in the code |
+| Archives (Python) | `filter="data"` for `tarfile` | Other or unknown archives (`zipfile` is safe and not reported) |
+| Data loading | `yaml.safe_load()` | `pickle`, because old data could not be read any more |
+| Secrets | Environment variable (Python and Node.js) | Browser code, config files, Go and Rust |
+| Node.js `exec` | `execFile` with a list of arguments | Commands that need a shell, and options that may choose one |
+| `eval`, outgoing requests, SQL and paths in JavaScript | None | Always needs a person |
 
 ---
 
@@ -128,8 +142,9 @@ pytest -v tests/
 ```
 Output:
 ```
-============================== 95 passed in 9.72s ==============================
+======================== 285 passed, 3 skipped in 38.59s ========================
 ```
+The 3 skipped tests run the YAML fix and need PyYAML (`pip install pyyaml`). The Node.js tests need `node`.
 
 ---
 
@@ -192,7 +207,7 @@ DuoGuard was compared with simple pattern matching on the two files in [`test-fi
 
 | Test File | Pattern Matches | Reported by DuoGuard | Result |
 | :--- | :--- | :--- | :--- |
-| `vulnerable_app.py` | 7 | 7 | All 7 found |
+| `vulnerable_app.py` | 7 | 7 | All 6 flaws found, one is reported twice |
 | `safe_app.py` (sanitized) | 6 | 0 | No false alarms |
 
 ---
